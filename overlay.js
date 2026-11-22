@@ -2,10 +2,13 @@
  * Remix Studio — 叠加子界面（2 步：框定范围 → 微调叠加）
  * 第 1 步：两段音频各自框定自定义范围
  *         （光标悬停变粗 + 右键 开始/结束/取消自定义；也可直接拖拽画范围）
- * 第 2 步：拼接式上下对齐——偏移滑块只移动下方音频；可调换上下顺序；
+ * 第 2 步：背景语义叠加——对齐设置中两段均显示所选范围波形；导出时背景整段保留，
+ *         另一段仅播放所选叠加范围（范围外铲除）；
+ *         对齐滑块 = 片段左缘相对背景所选范围左缘的位移：
+ *           最左 ↔ 片段左缘与背景范围左缘对齐；最右 ↔ 片段右缘与背景范围右缘对齐；
  *         音量·倍速两段分别调整（共 4 滑块 + 实时 BPM），整段音频生效；
  *         试听逻辑与拼接界面一致（单击设起点 / 拖拽范围循环 / 试听叠加结果）
- * 输出 = 两段完整音频叠混：下段整体平移使其范围起点 = 上段范围起点 + 偏移
+ * 输出 = 背景（整段）+ 片段（范围）叠混：片段可在背景所选范围（对齐窗口）内平移
  * ============================================================ */
 (function () {
   'use strict';
@@ -46,9 +49,10 @@
   let step = 0;         // 0 = 框定范围, 1 = 微调
   let active = 0;       // 第 1 步：当前卡（播放目标）
   let order = [0, 1];   // 第 2 步：[上段 segIdx, 下段 segIdx]
-  let offset = 0;       // 下段范围起点 − 上段范围起点（输出秒；0 = 开头对齐）
+  let offset = 0;       // 片段（非背景）左缘相对背景所选范围左缘的位移（输出秒；0 = 范围左缘对齐）
   const rates = [1, 1]; // 两段各自倍速（互不影响）
   const vols = [1, 1];  // 两段各自音量（1 = 不变，互不影响）
+  var bgIndex = 0;      // 背景音频（0 = 音乐1，1 = 音乐2）：背景整段保留，另一段仅叠加范围
   let dirty = false;    // 是否做过调整（退出时询问）
   let version = 0;      // 参数版本号（渲染缓存键）
   let heldAxis = 0;     // 第 2 步视图轴长（秒）：只在范围变宽时增长，避免两段互相牵动
@@ -427,31 +431,23 @@
    * 第 2 步：微调叠加
    * ============================================================ */
 
-  // 单段的输出几何：zs/ze = 范围区间在输出时间轴上的位置（相对本段起点），total = 本段贡献总长
+  // 单段的输出几何：zs = 所选范围起点（输出时间）；w = 范围长度；total = 整段时长 / 倍速
   function segPlan(i) {
     var seg = segs[i];
     var rate = rates[i] || 1;
     var r = seg.range;
-    var zs = r.from / rate;
-    var ze = r.to / rate;
-    var total = seg.buffer.duration / rate;
-    return { segIndex: i, seg: seg, rate: rate, vol: vols[i] || 1, zs: zs, ze: ze, total: total, w: ze - zs };
+    return { segIndex: i, seg: seg, rate: rate, vol: vols[i] || 1, zs: r.from / rate, total: seg.buffer.duration / rate, w: (r.to - r.from) / rate, isBg: (i === bgIndex) };
   }
 
-  // 叠混几何：上段从 0 开始；下段平移使其范围起点 = 上段范围起点 + offset
+  // 叠混几何：背景（整段）从输出 0 开始，其所选范围 [zs, zs+w] 为对齐窗口；
+  // 片段（仅范围）左缘 = 窗口起点 + offset（视图 0 = 窗口起点）
   function mixGeometry() {
-    var up = segPlan(order[0]);
-    var low = segPlan(order[1]);
-    var tB = (up.zs + offset) - low.zs;
-    var shift = Math.max(0, -tB);
-    var tA = shift;
-    var tB2 = tB + shift;
-    var total = Math.max(tA + up.total, tB2 + low.total);
-    return {
-      up: up, low: low, tA: tA, tB: tB2,
-      total: Math.max(0.1, total),
-      zu: tA + up.zs             // 上段范围起点（最终输出时间）
-    };
+    var plans = [segPlan(0), segPlan(1)];
+    var bg = plans[bgIndex];
+    var ot = plans[1 - bgIndex];
+    var zs = bg.zs;
+    var tOt = zs + offset;
+    return { bgPlan: bg, otPlan: ot, tBg: 0, tOt: tOt, total: Math.max(0.1, Math.max(bg.total, tOt + ot.w)), zu: zs };
   }
 
   // 离线渲染叠混结果（音量/倍速整段生效：两段各自独立的恒定速率与增益）
@@ -460,7 +456,7 @@
     var len = Math.max(1, Math.ceil(geo.total * sr));
     var Ctor = window.OfflineAudioContext || window.webkitOfflineAudioContext;
     var offline = new Ctor(2, len, sr);
-    [{ plan: geo.up, start: geo.tA }, { plan: geo.low, start: geo.tB }].forEach(function (p) {
+    [{ plan: geo.bgPlan, start: geo.tBg, isBg: true }, { plan: geo.otPlan, start: geo.tOt, isBg: false }].forEach(function (p) {
       var plan = p.plan, start = p.start;
       var src = offline.createBufferSource();
       src.buffer = plan.seg.buffer;
@@ -469,7 +465,13 @@
       gain.gain.value = plan.vol;           // 本段自己的音量
       src.connect(gain);
       gain.connect(offline.destination);
-      src.start(start);
+      if (plan.isBg) {
+        src.start(start);                   // 背景：整段保留
+      } else {
+        var r = plan.seg.range;
+        src.start(start, r.from);           // 非背景：从范围起点（缓冲时间）播放所选叠加范围
+        src.stop(start + (r.to - r.from) / plan.rate); // 范围外铲除
+      }
     });
     return offline.startRendering();
   }
@@ -709,11 +711,14 @@
 
   /* ---------------- 第 2 步渲染 ---------------- */
   function syncOffsetSlider() {
-    var up = segPlan(order[0]);
-    var low = segPlan(order[1]);
-    offset = clamp(offset, -low.w, up.w);
-    offsetInput.min = String(-low.w.toFixed(1));
-    offsetInput.max = String(up.w.toFixed(1));
+    var bg = segPlan(bgIndex), ot = segPlan(1 - bgIndex);
+    // 滑块行程两端 = 片段在背景所选范围（对齐窗口）内的两个极限：
+    //   min 0          → 片段左缘 ↔ 背景范围左缘对齐
+    //   max 窗口 − 片段 → 片段右缘 ↔ 背景范围右缘对齐
+    var maxOff = Math.max(0, bg.w - ot.w);
+    offset = clamp(offset, 0, maxOff);
+    offsetInput.min = '0';
+    offsetInput.max = String(maxOff);
     offsetInput.value = String(offset);
     offsetVal.textContent = (offset > 0 ? '+' : '') + offset.toFixed(1) + 's';
   }
@@ -721,22 +726,24 @@
   function layoutStep2() {
     var W = timeline.clientWidth;
     if (!W) return;
-    var up = segPlan(order[0]);
-    var low = segPlan(order[1]);
-    // 轴长只在某段范围变宽（倍速调慢）时增长：调快/调音量绝不会牵动另一段的显示
-    var need = up.w + low.w;
+    var geo = mixGeometry();
+    var bg = geo.bgPlan, ot = geo.otPlan;
+    // 视图轴 = 对齐窗口（背景所选范围）；轴长只在布局变宽（片段长于窗口）时增长
+    var need = Math.max(bg.w, offset + ot.w);
     if (need > heldAxis) heldAxis = need;
     var axis = Math.max(0.1, heldAxis);
     viewGeom = { axis: axis };
+    // 上条 = 背景所选范围；下条 = 片段（左缘位移 = offset）——所见即对齐关系
     barU.style.left = '0px';
-    barU.style.width = (W * up.w / axis) + 'px';
-    barL.style.left = (W * offset / axis) + 'px'; // 只随「下段位置」滑块移动
-    barL.style.width = (W * low.w / axis) + 'px';
+    barU.style.width = (W * bg.w / axis) + 'px';
+    barL.style.left = (W * offset / axis) + 'px';
+    barL.style.width = (W * ot.w / axis) + 'px';
     updateMarkers();
   }
 
-  function drawStep2Wave(pos) { // pos: 0 = 上段, 1 = 下段
-    var seg = segs[order[pos]];
+  function drawStep2Wave(pos) { // pos: 0 = 背景条（所选范围）, 1 = 片段条（仅范围）
+    var idx = pos === 0 ? bgIndex : 1 - bgIndex;
+    var seg = segs[idx];
     drawWave(pos === 0 ? canvasU : canvasL, seg.buffer, seg.range.from, seg.range.to);
   }
 
@@ -746,20 +753,45 @@
   }
 
   function updateHint() {
-    var txt;
-    if (Math.abs(offset) < 0.05) {
-      txt = '两段范围开头对齐。';
-    } else if (offset > 0) {
-      txt = '下方音频在上段范围起点后 ' + offset.toFixed(1) + 's 接入。';
-    } else {
-      txt = '下方音频在上段范围起点前 ' + (-offset).toFixed(1) + 's 接入。';
-    }
-    hintEl.textContent = txt + '拖动「下段位置」滑块只移动下方音频；单击时间轴设试听起点，按住拖动画出循环范围。';
+    var txt = offset < 0.05
+      ? '片段与背景范围左缘对齐。'
+      : '片段在背景范围左缘后 ' + offset.toFixed(1) + 's 处接入。';
+    hintEl.textContent = '两段均显示所选范围，导出时背景保留整段；' + txt + '单击时间轴设试听起点，按住拖动画出循环范围。';
   }
 
   function renderStep2() {
     stepBody.innerHTML = '';
     heldAxis = 0; // 进入本步：轴长按当前几何重建
+
+    /* --- 背景音乐选择卡 --- */
+    var bgCard = document.createElement('div');
+    bgCard.className = 'card';
+    var bgTitle = document.createElement('h2');
+    bgTitle.className = 'section-title';
+    bgTitle.textContent = '背景音乐（导出时整段保留）';
+    bgCard.appendChild(bgTitle);
+    var bgRow = document.createElement('div');
+    bgRow.className = 'ov-bg-row';
+    [0, 1].forEach(function (i) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn btn-small ov-bg-btn' + (bgIndex === i ? ' active' : '');
+      b.textContent = '音乐' + (i + 1) + (i === 0 ? '（上）' : '（下）');
+      b.addEventListener('click', function () {
+        if (bgIndex === i) return;
+        bgIndex = i;
+        version++;
+        renderStep2(); // 重建：按钮态 / 标签 / 几何 / 波形刷新
+        schedulePreviewRestart(); // 试听中则按新背景重播
+      });
+      bgRow.appendChild(b);
+    });
+    bgCard.appendChild(bgRow);
+    var bgNote = document.createElement('p');
+    bgNote.className = 'ov-card-hint';
+    bgNote.textContent = '对齐时两段均显示所选范围；导出时背景整段保留，另一段只保留叠加范围（范围外铲除）。';
+    bgCard.appendChild(bgNote);
+    stepBody.appendChild(bgCard);
 
     /* --- 对齐设置卡 --- */
     var card = document.createElement('div');
@@ -790,11 +822,10 @@
     var row = document.createElement('div');
     row.className = 'splice-row';
     row.innerHTML =
-      '<button id="btn-ov-swap" class="btn btn-small" type="button" title="交换两段音频的上下位置（下方音频继续由滑块调整）">⇅ 调换顺序</button>' +
-      '<input type="range" class="slider" min="-10" max="10" step="0.1" value="0">' +
+      '<span class="ov-param-label">片段位置（非背景）</span>' +
+      '<input type="range" class="slider" min="0" max="10" step="0.1" value="0">' +
       '<span class="splice-row-value">0.0s</span>';
     card.appendChild(row);
-    var btnSwap = row.querySelector('#btn-ov-swap');
     offsetInput = row.querySelector('input');
     offsetVal = row.querySelector('.splice-row-value');
 
@@ -886,12 +917,13 @@
         var input = r.querySelector('input');
         if (val && input) attachValueEditor(val, input);
       });
+      if (offsetVal && offsetInput) attachValueEditor(offsetVal, offsetInput);
     }
     stepBody.appendChild(params);
 
     /* --- 状态落位 --- */
-    tagU.textContent = '音乐' + (order[0] + 1) + ' · 叠加范围（上）';
-    tagL.textContent = '音乐' + (order[1] + 1) + ' · 叠加范围（下）';
+    tagU.textContent = '音乐' + (bgIndex + 1) + ' · 背景·所选范围（上）';
+    tagL.textContent = '音乐' + (2 - bgIndex) + ' · 仅叠加范围（下）';
     syncOffsetSlider();
     layoutStep2();
     drawStep2Waves();
@@ -906,24 +938,6 @@
       layoutStep2();
       updateHint();
       schedulePreviewRestart();
-    });
-    btnSwap.addEventListener('click', function () {
-      stopPreview();
-      order = [order[1], order[0]];
-      offset = -offset; // 保持相对位置不变：滑块改为控制新的下方音频
-      var up = segPlan(order[0]);
-      var low = segPlan(order[1]);
-      offset = clamp(offset, -low.w, up.w);
-      dirty = true;
-      version++;
-      heldAxis = 0; // 上下互换后轴长重建
-      tagU.textContent = '音乐' + (order[0] + 1) + ' · 叠加范围（上）';
-      tagL.textContent = '音乐' + (order[1] + 1) + ' · 叠加范围（下）';
-      syncOffsetSlider();
-      layoutStep2();
-      drawStep2Waves();
-      updateHint();
-      showToast('已调换上下顺序：滑块现在控制音乐' + (order[1] + 1));
     });
     btnPreview.addEventListener('click', togglePreview);
     timeline.addEventListener('pointerdown', timelinePointerDown);
@@ -978,8 +992,9 @@
     wizardTitle.textContent = step === 0 ? '第 1 步 · 框定叠加范围' : '第 2 步 · 微调叠加';
     wizardDesc.textContent = step === 0
       ? '分别为两段音频框定叠加范围：右键光标设定起点与终点，或在波形上拖拽。'
-      : '两段范围上下对齐，滑块调整下方音频位置；音量与倍速独立可调。';
+      : '上为背景所选范围（导出时保留整段），滑块移动下方片段对齐；音量与倍速独立可调。';
     btnBack.hidden = step === 0;
+    btnPlay.hidden = step === 1; // 第 2 步只保留对齐设置卡内的试听按钮
     btnNext.hidden = step === 1;
     btnPlay.textContent = step === 0 ? '▶︎ 播放' : '▶︎ 试听叠加结果';
     stepTip.textContent = step === 0
@@ -1013,6 +1028,7 @@
       step = 0;
       active = 0;
       order = [0, 1];
+      bgIndex = 0; // 新会话：背景重置为音乐1
       offset = 0;
       rates[0] = 1; rates[1] = 1;
       vols[0] = 1; vols[1] = 1;
@@ -1023,6 +1039,46 @@
       previewStartT = null;
       previewRange = null;
       render();
+    },
+
+    /* --- 进度持久化交接（新增，供 persist.js 调用） --- */
+    getState: function () {
+      return {
+        trackIds: (trackIds || []).slice(),
+        segs: segs.map(function (s) {
+          return { range: s.range ? { from: s.range.from, to: s.range.to } : null };
+        }),
+        step: step,
+        offset: offset,
+        rates: rates.slice(),
+        vols: vols.slice(),
+        bgIndex: bgIndex,
+        previewStartT: previewStartT,
+        dirty: !!dirty
+      };
+    },
+    // 依赖顺序：先灌范围与参数，再 render()（第 2 步会据 offset/vols/rates 重建滑块与几何）
+    applyState: function (s) {
+      if (!s) return;
+      (s.segs || []).forEach(function (rec, i) {
+        const seg = segs[i];
+        if (!seg) return;
+        seg.range = rec.range ? { from: rec.range.from, to: rec.range.to } : null;
+        seg.rec = null;
+      });
+      if (s.rates) { rates[0] = s.rates[0] || 1; rates[1] = s.rates[1] || 1; }
+      if (s.vols) { vols[0] = (s.vols[0] != null ? s.vols[0] : 1); vols[1] = (s.vols[1] != null ? s.vols[1] : 1); }
+      bgIndex = (s.bgIndex === 1) ? 1 : 0;
+      offset = s.offset || 0;
+      previewStartT = (s.previewStartT == null) ? null : s.previewStartT;
+      heldAxis = 0;
+      version++;
+      step = 0;      // 先按第 1 步渲染（框定范围），再切到第 2 步，避免第 2 步读到未重建的卡片
+      render();
+      // 两段范围齐全才进第 2 步（第 2 步的一切几何都依赖范围；快照残缺时安全停在第 1 步）
+      const canStep2 = segs.length === 2 && segs.every(function (x) { return !!x.range; });
+      if (s.step === 1 && canStep2) { step = 1; render(); }
+      dirty = !!s.dirty; // 还原成离开时的值：退出时该询问仍然会询问
     }
   };
 

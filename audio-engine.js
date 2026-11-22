@@ -23,6 +23,46 @@
     return impulse;
   }
 
+  // 声音远近用的「房间脉冲」：少量早期反射 + 一层真正弥散的噪声尾巴（约 0.55s）。
+  // 尾巴必须够密、够强——如果只给几个离散延迟拷贝，听感会变成梳状滤波（像在调 EQ），
+  // 而不是「空间变大、声源变远」。左右声道用各自独立的噪声，得到去相关的立体声弥散场。
+  // 能量归一化（Σh²=1）+ ConvolverNode.normalize=false：湿路 RMS 增益就等于送出增益本身，
+  // 这样「等响度补偿」才能算得准（否则浏览器的自动归一化会让湿路电平随 IR 形状乱跳）。
+  function createDistanceIR(ctx) {
+    const rate = ctx.sampleRate;
+    const duration = 0.65;
+    const length = Math.max(1, Math.floor(rate * duration));
+    const ir = ctx.createBuffer(2, length, rate);
+    const taps = [
+      { t: 0.012, g: 0.50 },
+      { t: 0.019, g: 0.34 },
+      { t: 0.028, g: 0.22 },
+      { t: 0.041, g: 0.13 }
+    ];
+    for (let ch = 0; ch < 2; ch++) {
+      const data = ir.getChannelData(ch);
+      const side = ch === 0 ? 1 : 1.14;   // 右耳反射略晚
+      const amp = ch === 0 ? 1 : 0.86;    // 且略弱（头影）
+      for (let k = 0; k < taps.length; k++) {
+        const idx = Math.floor(rate * taps[k].t * side);
+        if (idx < length) data[idx] += taps[k].g * amp;
+      }
+      // 弥散尾巴：从 6ms 起平滑衰减到结尾，左右耳独立噪声（密、宽、无梳状染色）
+      const tailStart = Math.floor(rate * 0.006);
+      const tailAmp = 0.016;
+      for (let i = tailStart; i < length; i++) {
+        const x = (i - tailStart) / (length - tailStart);
+        data[i] += (Math.random() * 2 - 1) * tailAmp * Math.pow(1 - x, 2.2);
+      }
+      // 能量归一化：湿路总增益 = 1（由送出增益决定实际比例）
+      let e = 0;
+      for (let i = 0; i < length; i++) e += data[i] * data[i];
+      const g = e > 0 ? 1 / Math.sqrt(e) : 0;
+      for (let i = 0; i < length; i++) data[i] *= g;
+    }
+    return ir;
+  }
+
   // 电台底噪：白噪声
   function createNoiseBuffer(ctx, duration) {
     duration = duration || 2.0;
@@ -98,8 +138,9 @@
   function createGraph(ctx, getRainBuffer, noiseFollowsPlay) {
     const input = ctx.createGain();
 
+    // 次声/直流保护级（固定 20Hz）：这一级不参与「低切深度」推子
     const highpass = ctx.createBiquadFilter();
-    highpass.type = 'highpass'; highpass.frequency.value = 20;
+    highpass.type = 'highpass'; highpass.frequency.value = 20; highpass.Q.value = 0.707;
 
     const lowpass = [];
     for (let i = 0; i < 4; i++) {
@@ -108,12 +149,21 @@
       lowpass.push(lp);
     }
 
-    const lowShelf = ctx.createBiquadFilter();
-    lowShelf.type = 'lowshelf'; lowShelf.frequency.value = 200; lowShelf.gain.value = 0;
+    // 低频增强：80Hz 打点（Q0.7 ≈ 覆盖 60~150Hz 的厚度/冲击区）。
+    // 与旧的 lowshelf(200Hz) 相比：30~40Hz 的轰鸣区从 +12dB 降到 +3~4dB，而 60~100Hz 仍有 +8~9dB，抬得起来又不会轰
+    const lowEq = ctx.createBiquadFilter();
+    lowEq.type = 'peaking'; lowEq.frequency.value = 80; lowEq.Q.value = 0.7; lowEq.gain.value = 0;
     const midPeak = ctx.createBiquadFilter();
     midPeak.type = 'peaking'; midPeak.frequency.value = 1000; midPeak.Q.value = 0.8; midPeak.gain.value = 0;
     const highShelf = ctx.createBiquadFilter();
     highShelf.type = 'highshelf'; highShelf.frequency.value = 2000; highShelf.gain.value = 0;
+
+    // 低切（可调深度，24 dB/oct）：两级串联 Butterworth（Q=0.541 / 1.307）→ 通带平坦、阻带更陡。
+    // 位置在低频增强之后、饱和器之前：切在「加」之后才切得住，同时保护饱和器不被次低频顶爆。
+    const hpCutA = ctx.createBiquadFilter();
+    hpCutA.type = 'highpass'; hpCutA.frequency.value = 20; hpCutA.Q.value = 0.541;
+    const hpCutB = ctx.createBiquadFilter();
+    hpCutB.type = 'highpass'; hpCutB.frequency.value = 20; hpCutB.Q.value = 1.307;
 
     const shaper = ctx.createWaveShaper();
     shaper.oversample = '2x';
@@ -164,16 +214,68 @@
     const sideAmp = ctx.createGain(); sideAmp.gain.value = 1;
     const sideInv = ctx.createGain(); sideInv.gain.value = -1;
 
-    // 3D 环绕级（HRTF）：声源绕听者头部匀速转圈。速度推子=转一圈秒数，范围推子=轨道半径；
-    // 干/湿双路：速度或范围为 0 时走干路（完全直通，无任何 HRTF 染色）。节拍器 metroGain 不经过此级。
+    // 声音远近级（听感距离）：空气吸收 + 直达声/早期反射的等能量交换 + 反射预延迟。
+    // 距离=0 时全直通（高频 +0dB、电平 1、反射送出 0），不改变任何既有音色。
+    // 关键：直达声电平随距离只轻微下降并做「等响度补偿」——湿路增加多少能量，
+    // 直达声就按 sqrt(1+r²) 同步压低，总 RMS 基本不变。这样听感是「变远」而不是「变小声」。
+    const distAir = ctx.createBiquadFilter();
+    distAir.type = 'highshelf'; distAir.frequency.value = 3000; distAir.gain.value = 0;
+    // 距离越远，立体声声场越窄（远处声源的双耳差异变小）——这是不靠音量/混响也能听出来的距离线索
+    const distSide = ctx.createGain(); distSide.gain.value = 1;
+    const distLevel = ctx.createGain(); distLevel.gain.value = 1;
+    const distVerbSend = ctx.createGain(); distVerbSend.gain.value = 0;
+    const distPreDelay = ctx.createDelay(0.2); distPreDelay.delayTime.value = 0; // 越远反射到达越晚
+    const distConvolver = ctx.createConvolver();
+    distConvolver.buffer = createDistanceIR(ctx);
+    distConvolver.normalize = false; // IR 已做能量归一化，湿路增益 = 送出增益（等响度补偿的前提）
+    const distVerbWet = ctx.createGain(); distVerbWet.gain.value = 1;
+
+    // 3D 环绕级（等功率声像）：声源绕听者匀速转圈。速度推子=转一圈秒数，范围推子=轨道半径；
+    // 干/湿双路：速度或范围为 0 时走干路（完全直通）。节拍器 metroGain 不经过此级。
+    //
+    // 为什么不用 HRTF：Chrome 的 HRTF 在声源持续移动时按渲染块切换 HRIR 滤波器，
+    // 会产生持续的「兹拉/爆裂」伪影（用 a-rate 信号驱动坐标时尤其明显），无法靠电平或限幅消除。
+    // 等功率声像的左右增益连续变化，没有任何滤波器切换，转动绝对干净；代价是没有前后脑的频谱差异。
     const surroundDry = ctx.createGain(); surroundDry.gain.value = 1;
     const surroundWet = ctx.createGain(); surroundWet.gain.value = 0;
     const panner = ctx.createPanner();
-    panner.panningModel = 'HRTF';
+    panner.panningModel = 'equalpower';
     panner.distanceModel = 'inverse';
     panner.rolloffFactor = 0; // 距离不衰减：只有方向感，无音量起伏（审美上更耐听）
     panner.refDistance = 1;
-    panner.positionX.value = 0; panner.positionY.value = 0; panner.positionZ.value = -1;
+    // 显式单声道再送入 panner：等功率声像对立体声输入的处理（下混/交叉馈送）因浏览器而异，
+    // 统一成单声道后左右声像只由位置决定，行为可预测。
+    panner.channelCount = 1;
+    panner.channelCountMode = 'explicit';
+    panner.channelInterpretation = 'speakers';
+    // 安全软限幅：等功率声像本身不会超过输入峰值，这里只作为兜底，防止极端电平下的削波。
+    // 干路（未开环绕）不经过此级，音色零改动。
+    //
+    // 关键：WaveShaper 的曲线定义域只有 [−1,1]，输入超过 ±1 会被【钳到曲线端点】——那本身就是硬削波。
+    // 所以先用 0.4 的预增益把信号压进定义域（可处理到 +8dBFS 的峰值），限幅后再用 2.5 还原电平。
+    // 线性区对应源信号 |x| ≤ 0.8（0.8×0.4=0.32），日常电平完全不染色。
+    const SURROUND_PRE = 0.4;
+    const SURROUND_POST = 1 / SURROUND_PRE;
+    const surroundPre = ctx.createGain(); surroundPre.gain.value = SURROUND_PRE;
+    const surroundLimit = ctx.createWaveShaper();
+    surroundLimit.oversample = '2x';
+    (function () {
+      const n = 2048, curve = new Float32Array(n);
+      const T = 0.8 * SURROUND_PRE;              // 线性阈值（换算到预增益后的刻度）0.32
+      const CEIL = 0.95 * SURROUND_PRE;          // 峰值上限（换算后）0.38 → 还原后 0.95
+      for (let i = 0; i < n; i++) {
+        const x = (i / (n - 1)) * 2 - 1;
+        const a = Math.abs(x);
+        // 阈值处斜率为 1（与线性段无缝衔接），之后 tanh 平滑压限
+        curve[i] = a <= T ? x : (x < 0 ? -1 : 1) * (T + (CEIL - T) * Math.tanh((a - T) / (1 - T)) / Math.tanh(1));
+      }
+      surroundLimit.curve = curve;
+    })();
+    const surroundPost = ctx.createGain(); surroundPost.gain.value = SURROUND_POST;
+    // 三轴固有值必须保持 0：按 Web Audio 规范，连到 AudioParam 的信号与固有值【相加】
+    // （最终值 = 固有值 + 连接信号之和，不是覆盖）。任何非 0 固有值都会把圆轨道整体平移，
+    // 使听者偏离轨道圆心 → 各方位角速度不均（离听者近的一侧明显变快）。
+    panner.positionX.value = 0; panner.positionY.value = 0; panner.positionZ.value = 0;
     const orbitX = ctx.createGain(); orbitX.gain.value = 0;
     const orbitZ = ctx.createGain(); orbitZ.gain.value = 0;
     const oscSin = ctx.createOscillator(); oscSin.type = 'sine'; oscSin.frequency.value = 0;
@@ -183,19 +285,23 @@
     oscCos.frequency.value = 0;
     oscSin.connect(orbitX); orbitX.connect(panner.positionX); // x = R·sin(2πft)
     oscCos.connect(orbitZ); orbitZ.connect(panner.positionZ); // z = R·cos(2πft)
+    // 两轴同频、仅差 90° 相位 → 轨迹是以听者为圆心的正圆 → 角速度恒定，各方位速度一致
     oscSin.start(); oscCos.start();
 
     // 连线
     input.connect(highpass);
     let prev = highpass;
     for (const lp of lowpass) { prev.connect(lp); prev = lp; }
-    prev.connect(lowShelf);
-    lowShelf.connect(midPeak);
+    prev.connect(lowEq);
+    lowEq.connect(midPeak);
     midPeak.connect(highShelf);
 
-    highShelf.connect(shaper);
+    // 低切两级插在 EQ 之后、饱和之前
+    highShelf.connect(hpCutA);
+    hpCutA.connect(hpCutB);
+    hpCutB.connect(shaper);
     shaper.connect(master);
-    highShelf.connect(chorusDelay);
+    hpCutB.connect(chorusDelay); // 合唱从低切之后取信号，避免湿路把次低频又带回来
     chorusDelay.connect(chorusWet);
     chorusWet.connect(master);
 
@@ -216,12 +322,23 @@
     wideSplit.connect(sideL, 0); wideSplit.connect(sideR, 1);
     sideL.connect(sideSum); sideR.connect(sideSum);
     sideSum.connect(sideAmp);
-    sideAmp.connect(wideMerge, 0, 0);
-    sideAmp.connect(sideInv); sideInv.connect(wideMerge, 0, 1);
+    sideAmp.connect(distSide);
+    distSide.connect(wideMerge, 0, 0);
+    distSide.connect(sideInv); sideInv.connect(wideMerge, 0, 1);
     midSum.connect(wideMerge, 0, 0);
     midSum.connect(wideMerge, 0, 1);
-    wideMerge.connect(surroundDry); surroundDry.connect(output);
-    wideMerge.connect(panner); panner.connect(surroundWet); surroundWet.connect(output);
+    // 远近级接在宽度级之后：距离作用于整体声像，再交给环绕级定位
+    wideMerge.connect(distAir);
+    distAir.connect(distLevel);
+    distLevel.connect(surroundDry); surroundDry.connect(output);
+    distLevel.connect(panner);
+    panner.connect(surroundPre); surroundPre.connect(surroundLimit);
+    surroundLimit.connect(surroundPost); surroundPost.connect(surroundWet); surroundWet.connect(output);
+    // 远距离早期反射：从远近级之后取出（含空气吸收），加预延迟后直接进输出
+    // （不经过 HRTF 摆动：反射是弥散的，跟着头部转反而假）
+    distLevel.connect(distVerbSend);
+    distVerbSend.connect(distPreDelay); distPreDelay.connect(distConvolver);
+    distConvolver.connect(distVerbWet); distVerbWet.connect(output);
 
     noiseGain.connect(noiseLowpass);
     noiseLowpass.connect(master);
@@ -266,8 +383,12 @@
     }
 
     function applyParams(p, immediate) {
-      // 高通
-      ramp(ctx, highpass.frequency, p.highpass || 20, 0.03, immediate);
+      // 次声保护级：固定 20Hz（不随低切推子变化）
+      ramp(ctx, highpass.frequency, 20, 0.03, immediate);
+      // 低切深度：两级同步（合计 24 dB/oct），位于低频增强之后、饱和之前
+      const hpCut = clamp(p.highpass || 20, 20, 800);
+      ramp(ctx, hpCutA.frequency, hpCut, 0.03, immediate);
+      ramp(ctx, hpCutB.frequency, hpCut, 0.03, immediate);
       // 低通（级联）
       const cutoff = p.lowpassCutoff || 20000;
       const stages = p.lowpassStages || 0;
@@ -275,7 +396,7 @@
         ramp(ctx, lowpass[i].frequency, i < stages ? cutoff : 20000, 0.03, immediate);
       }
       // EQ
-      ramp(ctx, lowShelf.gain, p.lowGain || 0, 0.03, immediate);
+      ramp(ctx, lowEq.gain, p.lowGain || 0, 0.03, immediate);
       ramp(ctx, midPeak.gain, p.midGain || 0, 0.03, immediate);
       ramp(ctx, midPeak.frequency, p.midFreq || 1000, 0.03, immediate);
       ramp(ctx, highShelf.gain, p.highGain || 0, 0.03, immediate);
@@ -301,14 +422,30 @@
       ramp(ctx, surroundDry.gain, sOn ? 0 : 1, 0.03, immediate);
       ramp(ctx, surroundWet.gain, sOn ? 1 : 0, 0.03, immediate);
       if (sOn) {
-        const period = 16 - 12 * clamp(p.surroundSpeed || 0, 0, 1); // 一圈秒数：0.1→15.8s，1→4s
+        const period = 16 - 12 * clamp(p.surroundSpeed || 0, 0, 1); // 一圈秒数：0.1→14.8s，1→4s（正圆轨道，圈时即显示值）
         const sFreq = 1 / period;
         ramp(ctx, oscSin.frequency, sFreq, 0.05, immediate);
         ramp(ctx, oscCos.frequency, sFreq, 0.05, immediate);
         const radius = 3 * clamp(p.surroundRange || 0, 0, 1); // 轨道半径（米）
         ramp(ctx, orbitX.gain, radius, 0.05, immediate);
         ramp(ctx, orbitZ.gain, radius, 0.05, immediate);
+      } else {
+        // 关闭环绕时把轨道半径收回 0：panner 停在圆心不再摆动。
+        // 湿路增益本来就是 0（听不到），但避免下次开启时从「还在转」的半途状态接管。
+        ramp(ctx, orbitX.gain, 0, 0.05, immediate);
+        ramp(ctx, orbitZ.gain, 0, 0.05, immediate);
       }
+      // 声音远近：0 = 原样（全直通），1 = 最远。三条距离线索同时增强：
+      // ① 空气吸收（3kHz 以上高频变少）② 早期反射占比上升（直达/反射能量比下降）
+      // ③ 反射到达更晚（预延迟）。并做等响度补偿：总 RMS ≈ 1，音量基本不变。
+      const dNear = clamp(p.distance || 0, 0, 1);
+      const wetRatio = 1.15 * dNear;                                               // 反射/直达 能量比
+      const dComp = (1 / Math.sqrt(1 + wetRatio * wetRatio)) * (1 + 0.08 * dNear); // 等响度补偿
+      ramp(ctx, distAir.gain, -14 * dNear, 0.03, immediate);
+      ramp(ctx, distSide.gain, 1 - 0.4 * dNear, 0.03, immediate);   // 声场收窄到 60%
+      ramp(ctx, distLevel.gain, dComp, 0.03, immediate);
+      ramp(ctx, distVerbSend.gain, dComp * wetRatio, 0.03, immediate);
+      ramp(ctx, distPreDelay.delayTime, 0.03 * dNear, 0.03, immediate);
       // 音量：预设补偿 × 音量调节倍率
       const presetGain = Math.pow(10, (p.volumeDb || 0) / 20);
       const volGain = (p.volumeGain != null) ? p.volumeGain : 1;
@@ -331,7 +468,11 @@
     return {
       input, output, metroGain, applyParams, dispose, setNoise, noiseFollowsPlay: !!noiseFollowsPlay,
       // 3D 环绕级调试句柄（测试与可视化用）
-      surround: { dry: surroundDry, wet: surroundWet, oscSin: oscSin, oscCos: oscCos, orbitX: orbitX, orbitZ: orbitZ }
+      surround: { dry: surroundDry, wet: surroundWet, panner: panner, limitPre: surroundPre, limit: surroundLimit, limitPost: surroundPost, oscSin: oscSin, oscCos: oscCos, orbitX: orbitX, orbitZ: orbitZ },
+      // 远近级调试句柄（测试用）
+      distance: { air: distAir, side: distSide, level: distLevel, send: distVerbSend, preDelay: distPreDelay, convolver: distConvolver, wet: distVerbWet },
+      // 滤波级调试句柄（测试用：验证 EQ 顺序与低切两级）
+      filters: { input: input, highpass: highpass, lowEq: lowEq, midPeak: midPeak, highShelf: highShelf, shaper: shaper, hpCutA: hpCutA, hpCutB: hpCutB }
     };
   }
 
@@ -455,7 +596,8 @@
       this.effectStrength = 0.5;   // 效果强度 0~1（默认 50%）
       this._surroundSpeed = 0;     // 3D 环绕速度 0~1（0=关；独立于预设/效果强度）
       this._surroundRange = 0;     // 3D 环绕范围 0~1（0=关）
-      this._tweaks = { muffle: 0.5, reverb: 0.5, warmth: 0.5, bass: 0.5, mid: 0.5, treble: 0.5, volume: 0.5, echo: 0.5, drift: 0.5, width: 0.5, rumble: 0.5 };
+      this._distance = 0;          // 声音远近 0~1（0=原样/贴耳；独立于预设/效果强度）
+      this._tweaks = { muffle: 0.5, reverb: 0.5, warmth: 0.5, bass: 0.5, mid: 0.5, treble: 0.5, volume: 0.5, echo: 0.5, drift: 0.5, width: 0.5, rumble: 0 };
       this.metronome = { on: false, factor: 1 }; // 节拍器开关与倍率（0.5/1/2）
       this._metroBufs = {};
       this._metroGridCache = null;  // 节拍网格缓存 { key, val }（随新音频清空）
@@ -576,7 +718,7 @@
       this.currentPreset = null;
       this._rate = 1;
       this._metroGridCache = null;
-      this._tweaks = { muffle: 0.5, reverb: 0.5, warmth: 0.5, bass: 0.5, mid: 0.5, treble: 0.5, volume: 0.5, echo: 0.5, drift: 0.5, width: 0.5, rumble: 0.5 };
+      this._tweaks = { muffle: 0.5, reverb: 0.5, warmth: 0.5, bass: 0.5, mid: 0.5, treble: 0.5, volume: 0.5, echo: 0.5, drift: 0.5, width: 0.5, rumble: 0 };
     }
 
     _buildGraph() {
@@ -601,13 +743,19 @@
 
       // 基础参数：预设或中性（原声时微调同样生效）
       const base = this.currentPreset || N;
+      // 低切深度：滑块「最底 = 不切（预设基准）→ 最顶 = 目标」，整条行程都有效、无死区。
+      // 目标 = max(320Hz, 基准×4)：低基准（多数预设 20Hz）给到真能切掉轰鸣的 320Hz，
+      // 高基准（深夜电台 300Hz）至少 4 倍。上限 800Hz——再高会把音乐切得没底。
+      const hpBase = base.highpass || 20;
+      const hpTarget = Math.max(320, hpBase * 4);
 
       // 全量目标（微调已应用，对应 strength=1）
       const target = {
         lowpassCutoff: clamp(base.lowpassCutoff * Math.pow(2, -off('muffle') * 1.5), 100, 20000),
         lowpassStages: base.lowpassStages || (off('muffle') > 0 ? 1 : 0),
-        highpass: clamp((base.highpass || 20) * Math.pow(2, Math.max(0, off('rumble')) * 2), 20, 8000),
-        lowGain: (base.lowGain || 0) + off('bass') * 12,
+        // 对数域插值：滑块值直接作指数 → v=0（最底）不切；v=1（最顶）到 hpTarget
+        highpass: clamp(hpBase * Math.pow(hpTarget / hpBase, clamp(v.rumble, 0, 1)), 20, 800),
+        lowGain: (base.lowGain || 0) + off('bass') * 9,
         midGain: (base.midGain || 0) + off('mid') * 8,
         midFreq: base.midFreq || 1000,
         highGain: (base.highGain || 0) + off('treble') * 12,
@@ -634,9 +782,9 @@
       return {
         lowpassCutoff: clamp(interpFreq(N.lowpassCutoff, target.lowpassCutoff), 100, 20000),
         lowpassStages: target.lowpassStages,
-        highpass: clamp(interpFreq(N.highpass, target.highpass), 20, 8000),
+        highpass: clamp(interpFreq(N.highpass, target.highpass), 20, 800),
         // EQ 增益限幅随灵敏度 ×2 同步放宽，保证效果强度仍按原比例作用
-        lowGain: clamp(gainOf(target.lowGain), -24, 24),
+        lowGain: clamp(gainOf(target.lowGain), -14, 14),
         midGain: clamp(gainOf(target.midGain), -16, 16),
         midFreq: target.midFreq,
         highGain: clamp(gainOf(target.highGain), -24, 24),
@@ -652,6 +800,7 @@
         stereoWidth: clamp(1 + off('width') * strength, 0, 2.5), // 声场宽度：1=原始，0=单声道，>1 加宽
         surroundSpeed: clamp(this._surroundSpeed || 0, 0, 1),    // 3D 环绕：0=关（独立于效果强度）
         surroundRange: clamp(this._surroundRange || 0, 0, 1),
+        distance: clamp(this._distance || 0, 0, 1),              // 声音远近：0=原样（独立于效果强度）
         volumeDb: clamp(target.volumeDb * strength, -12, 6),
         volumeGain: Math.min(1.5, v.volume * 2)  // 音量调节 0~1.5（0=无声）
       };
@@ -671,14 +820,14 @@
     applyPreset(preset) {
       this.currentPreset = preset;
       this.effectStrength = 0.5;
-      this._tweaks = { muffle: 0.5, reverb: 0.5, warmth: 0.5, bass: 0.5, mid: 0.5, treble: 0.5, volume: 0.5, echo: 0.5, drift: 0.5, width: 0.5, rumble: 0.5 };
+      this._tweaks = { muffle: 0.5, reverb: 0.5, warmth: 0.5, bass: 0.5, mid: 0.5, treble: 0.5, volume: 0.5, echo: 0.5, drift: 0.5, width: 0.5, rumble: 0 };
       this._applyCurrent(false);
     }
 
     clearPreset() {
       this.currentPreset = null;
       this.effectStrength = 0.5;
-      this._tweaks = { muffle: 0.5, reverb: 0.5, warmth: 0.5, bass: 0.5, mid: 0.5, treble: 0.5, volume: 0.5, echo: 0.5, drift: 0.5, width: 0.5, rumble: 0.5 };
+      this._tweaks = { muffle: 0.5, reverb: 0.5, warmth: 0.5, bass: 0.5, mid: 0.5, treble: 0.5, volume: 0.5, echo: 0.5, drift: 0.5, width: 0.5, rumble: 0 };
       this._applyCurrent(false);
     }
 
@@ -934,6 +1083,28 @@
       this._surroundSpeed = clamp(speed || 0, 0, 1);
       this._surroundRange = clamp(range || 0, 0, 1);
       this._applyCurrent(false);
+    }
+
+    /* ---------------- 声音远近（听感距离：空气吸收 + 电平 + 混响） ---------------- */
+    setDistance(v) {
+      this._distance = clamp(v || 0, 0, 1);
+      this._applyCurrent(false);
+    }
+    distanceValue() {
+      return clamp(this._distance || 0, 0, 1);
+    }
+
+    // 当前「低切」的实际截止频率（Hz）：含预设、效果强度、微调三者的综合结果，供界面显示
+    highpassHz() {
+      return this._computeParams().highpass;
+    }
+
+    // 当前某段 EQ 的实际增益（dB）：low | mid | high，含义同上（供界面显示真实作用量）
+    eqGainDb(band) {
+      const p = this._computeParams();
+      if (band === 'mid') return p.midGain;
+      if (band === 'high') return p.highGain;
+      return p.lowGain;
     }
 
     /* ---------------- 淡入淡出（试听与导出共用同一线性包络） ---------------- */

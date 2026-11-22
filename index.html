@@ -12,7 +12,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=20261012">
 </head>
 <body>
   <div class="app">
@@ -24,6 +24,15 @@
       <p class="subtitle">多轨音频编辑器</p>
     </header>
 
+    <!-- 进度恢复横幅：启动时发现上次未完成的进度才出现（绝不静默覆盖） -->
+    <div id="resume-banner" class="resume-banner" hidden>
+      <span class="resume-text" id="resume-banner-text"></span>
+      <span class="resume-actions">
+        <button id="btn-resume-yes" class="btn btn-small btn-primary" type="button">恢复</button>
+        <button id="btn-resume-no" class="btn btn-small" type="button">丢弃</button>
+      </span>
+    </div>
+
     <main class="main">
       <!-- ====== 主界面：多轨编辑器 ====== -->
       <section id="studio">
@@ -34,6 +43,9 @@
           <button id="btn-studio-import" class="btn btn-small" type="button">导入音频</button>
           <button id="btn-toolbar-replay" class="btn btn-small" type="button" title="光标回到开头；正在播放时当前音频从开头重播（不改变播放对象）">从头播放</button>
           <input type="file" id="studio-file-input" accept=".mp3,audio/mpeg,audio/*" multiple hidden>
+          <button id="btn-project-save" class="btn btn-small" type="button" title="把当前工作区存成一个工程文件（可备份、可换机器）">保存工程</button>
+          <button id="btn-project-open" class="btn btn-small" type="button" title="打开之前保存的工程文件，接着做">打开工程</button>
+          <input type="file" id="project-file-input" accept=".rmxproj" hidden>
           <span class="toolbar-sep"></span>
           <button id="btn-tool-mask" class="btn btn-small" type="button">蒙版</button>
           <button id="btn-tool-splice" class="btn btn-small" type="button">拼接</button>
@@ -54,6 +66,7 @@
             <label class="hide-filter-item"><input type="checkbox" data-filter="hidden"><span>隐藏文件</span></label>
           </span>
           <span class="import-bar" id="import-bar" hidden><i></i></span>
+          <span class="persist-status" id="persist-status"></span>
           <span class="studio-import-status" id="studio-import-status"></span>
         </div>
 
@@ -189,6 +202,21 @@
           <div class="fade-strip-wrap" id="mask-fade-strip"></div>
 
           <div class="tweak-group" id="tweak-group"></div>
+        </section>
+
+        <!-- 声音远近（听感距离：空气吸收 + 直达声电平 + 空间混响） -->
+        <section class="card surround" id="distance-section" hidden>
+          <div class="surround-head">
+            <h2 class="section-title">声音远近</h2>
+            <span class="metro-bpm" id="distance-state">原声</span>
+          </div>
+          <div class="surround-row">
+            <span class="surround-label">距离</span>
+            <input type="range" id="distance-slider" class="slider" min="0" max="1" step="0.01" value="0">
+            <span class="surround-value" id="distance-val">0.5 m</span>
+            <button id="distance-reset" class="slider-reset" type="button" title="重置声音远近" hidden>↺︎</button>
+          </div>
+          <p class="surround-note">0（最左）= 贴耳原声 · 越往右离耳朵越远：空气吸收 + 早期反射 + 反射延迟，并做等响度补偿（距离变化、音量基本不变）· 试听与导出效果一致</p>
         </section>
 
         <!-- 3D 环绕（HRTF 头部建模，建议佩戴耳机） -->
@@ -394,13 +422,14 @@
   <!-- Toast 轻提示 -->
   <div id="toast" class="toast" hidden aria-live="polite"></div>
 
-  <script src="rain-data.js"></script>
-  <script src="audio-engine.js"></script>
-  <script src="exporter.js"></script>
-  <script src="value-editor.js"></script>
-  <script src="studio.js"></script>
-  <script src="main.js"></script>
-  <script src="splice.js"></script>
-  <script src="overlay.js"></script>
+  <script src="rain-data.js?v=20260922"></script>
+  <script src="audio-engine.js?v=20261022e"></script>
+  <script src="exporter.js?v=20260922"></script>
+  <script src="value-editor.js?v=20260922"></script>
+  <script src="studio.js?v=20261012"></script>
+  <script src="main.js?v=20261022e"></script>
+  <script src="splice.js?v=20261012"></script>
+  <script src="overlay.js?v=20261012"></script>
+  <script src="persist.js?v=20261016"></script>
 </body>
 </html>

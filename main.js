@@ -4,6 +4,7 @@
  * ============================================================ */
 (function () {
   'use strict';
+  console.log('[Remix Studio] build 2026-10-22-distance5');
 
   function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -59,6 +60,12 @@
   const surroundRangeVal = document.getElementById('surround-range-val');
   const surroundRangeReset = document.getElementById('surround-range-reset');
 
+  const distanceSection = document.getElementById('distance-section');
+  const distanceState = document.getElementById('distance-state');
+  const distanceSlider = document.getElementById('distance-slider');
+  const distanceVal = document.getElementById('distance-val');
+  const distanceReset = document.getElementById('distance-reset');
+
   const tweakSection = document.getElementById('tweak-section');
   const tweakPresetName = document.getElementById('tweak-preset-name');
   const tweakGroup = document.getElementById('tweak-group');
@@ -101,6 +108,29 @@
   }
 
   /* ---------------- 蒙版界面加载（从主界面接收音频） ---------------- */
+  // 当前激活的预设 id（预设卡片用 active class 表达，直接反查即可，无需新增状态）
+  function currentPresetId() {
+    let id = null;
+    Object.keys(presetButtons).forEach(function (k) {
+      if (k !== '_clear' && presetButtons[k].classList.contains('active')) id = k;
+    });
+    return id;
+  }
+
+  // 蒙版页内带 id 的标量控件通用扫描：新增控件自动纳入，无需逐个登记
+  // 跳过：文件选择框、播放进度条（时刻在变，且已由主界面光标负责）、节拍器（在下面单独处理）
+  const MASK_SKIP_IDS = { seek: 1, 'metro-switch': 1 };
+  function maskControls() {
+    const out = {};
+    const section = document.getElementById('page-mask');
+    if (!section) return out;
+    Array.prototype.forEach.call(section.querySelectorAll('input'), function (el) {
+      if (!el.id || el.type === 'file' || MASK_SKIP_IDS[el.id]) return;
+      out[el.id] = (el.type === 'checkbox' || el.type === 'radio') ? (el.checked ? 1 : 0) : el.value;
+    });
+    return out;
+  }
+
   window.MaskStudio = {
     open: function (name, buffer, trackId) {
       maskTrackId = trackId;
@@ -108,6 +138,64 @@
       engine.setSpeed(1); // 防跨会话倍速残留
       engine.loadBuffer(buffer, name);
       afterLoadUI(name);
+    },
+    /* --- 进度持久化交接（新增，供 persist.js 调用） --- */
+    getState: function () {
+      const tweaks = {};
+      Object.keys(tweakInputs).forEach(function (k) { tweaks[k] = parseFloat(tweakInputs[k].input.value); });
+      return {
+        trackId: maskTrackId,
+        presetId: currentPresetId(),
+        tweaks: tweaks,
+        controls: maskControls(),
+        metro: { on: !!metroSwitch.checked, factor: metroFactor },
+        fades: { in: fadeInSec, out: fadeOutSec },
+        reversed: !!maskReversed,
+        dirty: !!maskDirty
+      };
+    },
+    // 依赖顺序严格：预设（会重置微调/强度）→ 微调 → 标量控件 → 节拍器 → 淡入淡出 → 倒放 → 脏标记
+    applyState: function (s) {
+      if (!s) return;
+      const preset = (s.presetId != null)
+        ? REMIX_PRESETS.filter(function (p) { return p.id === s.presetId; })[0] : null;
+      if (preset) onPreset(preset); else onClearPreset();
+
+      Object.keys(s.tweaks || {}).forEach(function (k) {
+        const entry = tweakInputs[k];
+        if (!entry) return;
+        entry.input.value = String(s.tweaks[k]);
+        entry.input.dispatchEvent(new Event('input')); // 复用既有处理器（含重置按钮显隐）
+      });
+
+      Object.keys(s.controls || {}).forEach(function (id) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        const v = s.controls[id];
+        if (el.type === 'checkbox' || el.type === 'radio') el.checked = !!v; else el.value = v;
+        el.dispatchEvent(new Event('input'));
+        if (el.type === 'checkbox' || el.type === 'radio') el.dispatchEvent(new Event('change'));
+      });
+
+      if (s.metro) {
+        metroSwitch.checked = !!s.metro.on;
+        metroFactor = s.metro.factor || 1;
+        metroFactorBtns.forEach(function (x) { x.classList.toggle('active', parseFloat(x.dataset.factor) === metroFactor); });
+        engine.setMetronome(metroSwitch.checked, metroFactor);
+        updateBpmLabels();
+      }
+
+      if (s.fades) {
+        fadeInSec = clamp(s.fades.in || 0, 0, 10);
+        fadeOutSec = clamp(s.fades.out || 0, 0, 10);
+        engine.setFades(fadeInSec, fadeOutSec);
+        if (fadeEls) fadeEls.refresh();
+      }
+
+      // 倒放：走它自己的按钮逻辑，保证与手动点击完全一致（双向都对）
+      if (!!s.reversed !== maskReversed) btnReverse.dispatchEvent(new Event('click'));
+
+      maskDirty = !!s.dirty; // 还原成离开时的值：返回时该询问仍然会询问
     }
   };
 
@@ -144,6 +232,9 @@
     surroundRange.value = 0;
     updateSurround();
     surroundSection.hidden = false;
+    distanceSlider.value = 0;
+    updateDistance();
+    distanceSection.hidden = false;
     updateMaskFilesUI();
     syncTransport();
     updateBpmLabels();
@@ -233,15 +324,48 @@
     {
       title: 'EQ 均衡器',
       items: [
-        { key: 'bass', label: '低频增强', title: '100Hz 以下低频增益（0% 削减 / 100% 增强）' },
-        { key: 'mid', label: '中频饱满', title: '500-2000Hz 中频增益（0% 削减 / 100% 增强）' },
-        { key: 'treble', label: '高频清晰', title: '4kHz 以上高频增益（0% 削减 / 100% 增强）' },
-        { key: 'rumble', label: '低切深度', title: '低频切除（50% 不切除 / 100% 切除更多低频轰鸣）' }
+        {
+          key: 'bass', label: '低频增强', fmt: eqDbFmt('low'),
+          title: '80Hz 打点：抬 60~150Hz 的厚度/冲击（−9dB ~ +9dB），30~40Hz 的轰鸣区只轻微抬升。旁边显示实际增益'
+        },
+        { key: 'mid', label: '中频饱满', fmt: eqDbFmt('mid'), title: '500-2000Hz 中频增益（−8dB ~ +8dB）。旁边显示实际增益' },
+        { key: 'treble', label: '高频清晰', fmt: eqDbFmt('high'), title: '4kHz 以上高频增益（−12dB ~ +12dB）。旁边显示实际增益' },
+        {
+          key: 'rumble', label: '低切深度', init: 0, // 初始在最底 = 不切（旧版停在中间，下半程是死区）
+          title: '低频切除 24dB/oct（最底 = 不切 / 最顶 ≈ 320Hz）。位于低频增强之后、饱和之前，旁边显示实际截止频率',
+          fmt: function () {
+            const hz = Math.round(engine.highpassHz());
+            return hz <= 21 ? '不切' : hz + ' Hz';
+          }
+        }
       ]
     }
   ];
   const VOLUME_TWEAK = { key: 'volume', label: '整体音量', title: '整体音量（0% 无声 / 50% 正常 / 100% 稍响）' };
   const tweakInputs = {};
+
+  // 微调数值显示：默认百分比；带 fmt 的（低切深度）显示实际截止频率
+  function tweakLabelText(item, v) {
+    return (item && item.fmt) ? item.fmt(v) : Math.round(v * 100) + '%';
+  }
+  // 每行的初始位置（重置基准）：默认中间 50%，低切深度为最底 0
+  function initialOf(item) {
+    return (item && item.init != null) ? item.init : 0.5;
+  }
+  // EQ 行的数值显示「引擎此刻的实际增益（dB）」——预设、效果强度、微调的综合结果，所见即所得
+  function eqDbFmt(band) {
+    return function () {
+      const v = engine.eqGainDb(band);
+      return (v > 0 ? '+' : '') + v.toFixed(1) + ' dB';
+    };
+  }
+  // 效果强度/预设会改变低切的实际频率 → 只刷新带 fmt 的行
+  function refreshTweakLabels() {
+    Object.keys(tweakInputs).forEach(function (key) {
+      const e = tweakInputs[key];
+      if (e.item && e.item.fmt) e.value.textContent = tweakLabelText(e.item, parseFloat(e.input.value));
+    });
+  }
 
   function buildTweakRow(item) {
     const row = document.createElement('div');
@@ -262,7 +386,7 @@
 
     const value = document.createElement('span');
     value.className = 'tweak-value';
-    value.textContent = '50%';
+    value.textContent = tweakLabelText(item, initialOf(item));
 
     // 竖直推子壳：input 原样放进去，由 CSS 旋转 90° 布局；拖动/键盘/事件行为完全不变
     const fader = document.createElement('div');
@@ -272,13 +396,14 @@
     row.appendChild(label);
     row.appendChild(fader);
     row.appendChild(value);
-    if (window.attachValueEditor) attachValueEditor(value, input); // 数值点击输入
+    // 带 fmt 的行显示的是换算后的物理量（如 Hz），与滑块的 0~1 不是同一单位 → 不挂数值输入框
+    if (window.attachValueEditor && !item.fmt) attachValueEditor(value, input); // 数值点击输入
     tweakGroup.appendChild(row);
 
     input.addEventListener('input', function () {
       const v = parseFloat(input.value);
-      value.textContent = Math.round(v * 100) + '%';
-      engine.setTweak(item.key, v);
+      engine.setTweak(item.key, v); // 先落参数：低切显示的是生效后的实际频率
+      value.textContent = tweakLabelText(item, v);
       maskDirty = true;
     });
 
@@ -290,16 +415,16 @@
     resetBtn.title = '重置' + item.label;
     resetBtn.hidden = true;
     resetBtn.addEventListener('click', function () {
-      input.value = 0.5;
+      input.value = initialOf(item);
       input.dispatchEvent(new Event('input'));
     });
     row.appendChild(resetBtn);
 
     input.addEventListener('input', function () {
-      resetBtn.hidden = Math.abs(parseFloat(input.value) - 0.5) < 1e-9;
+      resetBtn.hidden = Math.abs(parseFloat(input.value) - initialOf(item)) < 1e-9;
     });
 
-    return { input: input, value: value, row: row, resetBtn: resetBtn };
+    return { input: input, value: value, row: row, resetBtn: resetBtn, item: item };
   }
 
   function buildTweaks() {
@@ -328,8 +453,8 @@
   function resetTweakSliders() {
     Object.keys(tweakInputs).forEach(function (key) {
       const entry = tweakInputs[key];
-      entry.input.value = 0.5;
-      entry.value.textContent = '50%';
+      entry.input.value = initialOf(entry.item);
+      entry.value.textContent = tweakLabelText(entry.item, initialOf(entry.item));
       if (entry.resetBtn) entry.resetBtn.hidden = true; // 回到初始 → 重置按钮隐藏
     });
     if (mixStrength) {
@@ -344,6 +469,7 @@
     const v = parseFloat(mixStrength.value);
     mixVal.textContent = Math.round(v * 100) + '%';
     engine.setMix(v);
+    refreshTweakLabels(); // 效果强度会缩放低切的实际频率 → 显示同步
     maskDirty = true;
     mixReset.hidden = v === 0.5; // 回到 50% → 重置按钮隐藏
   });
@@ -433,6 +559,23 @@
   surroundRangeReset.addEventListener('click', function () {
     surroundRange.value = 0;
     surroundRange.dispatchEvent(new Event('input'));
+  });
+
+  /* ---------------- 声音远近（0=贴耳原声；向右=距离变远） ---------------- */
+  // 显示的米数只是贴近听感的近似刻度：近处细调、远处粗调（平方映射）
+  function distanceMeters(d) { return 0.5 + 24.5 * d * d; }
+  function updateDistance() {
+    const d = clamp(parseFloat(distanceSlider.value) || 0, 0, 1);
+    distanceVal.textContent = distanceMeters(d).toFixed(1) + ' m';
+    distanceState.textContent = d <= 0.001 ? '原声' : (d < 0.34 ? '近场' : (d < 0.67 ? '中景' : '远场'));
+    distanceReset.hidden = !(d > 0.001);
+    engine.setDistance(d);
+    maskDirty = true;
+  }
+  distanceSlider.addEventListener('input', updateDistance);
+  distanceReset.addEventListener('click', function () {
+    distanceSlider.value = 0;
+    distanceSlider.dispatchEvent(new Event('input'));
   });
 
   /* ---------------- 空格键 播放/暂停 ---------------- */

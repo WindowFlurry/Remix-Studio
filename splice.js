@@ -966,7 +966,50 @@
   window.SpliceStudio = {
     hasTracks: function () { return tracks.length > 0; },
     resetAll: resetAll,
-    loadTracks: loadTracks
+    loadTracks: loadTracks,
+
+    /* --- 进度持久化交接（新增，供 persist.js 调用） --- */
+    getState: function () {
+      return {
+        sourceIds: (sourceIds || []).slice(),
+        tracks: tracks.map(function (t) {
+          return { volume: t.volume, userRate: t.userRate, alignRate: t.alignRate, rate: t.rate };
+        }),
+        junctions: junctions.map(function (j) {
+          return { overlap: j.overlap || 0, fade: j.fade !== false, fadeInSec: j.fadeInSec || 0, fadeOutSec: j.fadeOutSec || 0 };
+        }),
+        activeJunction: activeJunction,
+        overlap: overlap,
+        bpmAlignMode: !!bpmAlignMode,
+        dirty: !!spliceDirty
+      };
+    },
+    // 先还原数据模型（段音量/倍速、衔接设置），再 render() 让界面与长条整体跟上
+    applyState: function (s) {
+      if (!s) return;
+      (s.tracks || []).forEach(function (rec, i) {
+        const t = tracks[i];
+        if (!t) return;
+        if (rec.volume != null) t.volume = rec.volume;
+        if (rec.userRate != null) t.userRate = rec.userRate;
+        if (rec.alignRate != null) t.alignRate = rec.alignRate;
+        if (rec.rate != null) t.rate = rec.rate;
+      });
+      junctions.length = 0;
+      (s.junctions || []).forEach(function (rec) {
+        junctions.push({
+          overlap: rec.overlap || 0, fade: rec.fade !== false,
+          fadeOutSec: rec.fadeOutSec || 0, fadeInSec: rec.fadeInSec || 0
+        });
+      });
+      activeJunction = clamp(s.activeJunction || 0, 0, Math.max(0, junctions.length - 1));
+      overlap = s.overlap || 0;
+      render();
+      setOverlap(overlap);      // 同步「重叠时长」输入与说明文字
+      // BPM 对齐模式：走它自己的按钮逻辑（进入时会按当前倍速重算对齐，结果与手动操作一致）
+      if (!!s.bpmAlignMode !== bpmAlignMode) btnBpmAlign.dispatchEvent(new Event('click'));
+      spliceDirty = !!s.dirty; // 还原成离开时的值：返回时该询问仍然会询问
+    }
   };
 
   /* ---------------- 初始化 ---------------- */

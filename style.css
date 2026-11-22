@@ -1435,6 +1435,17 @@ body.cursor-grabbing, body.cursor-grabbing * { cursor: ew-resize !important; }
 }
 .surround-note { margin: 12px 0 0; color: var(--muted); font-size: 0.76rem; line-height: 1.6; }
 
+/* ---------- 叠加：背景音乐选择 ---------- */
+.ov-bg-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ov-bg-btn.active {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+  box-shadow: 0 0 10px rgba(255, 79, 163, 0.4);
+}
+/* 偏移行 = 标签 + 滑块 + 数值：滑块列必须为 1fr，撑满整行 */
+#page-overlay .splice-row { grid-template-columns: auto 1fr auto; }
+
 /* ---------- 滑块数值点击输入框（全站共用） ---------- */
 .editable { cursor: text; }
 .editable:hover { color: var(--accent-2); text-decoration: underline dotted; }
@@ -1543,6 +1554,42 @@ body.cursor-grabbing, body.cursor-grabbing * { cursor: ew-resize !important; }
 .eq-bars i:nth-child(3) { background: #22E0C8; height: 50%; }
 .eq-bars i:nth-child(4) { background: #FFD23F; height: 90%; }
 .eq-bars i:nth-child(5) { background: #FF6FB5; height: 42%; }
+
+/* ---------- 进度恢复横幅 / 自动保存状态行 ---------- */
+.resume-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin: 0 0 14px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background:
+    linear-gradient(90deg, rgba(255, 79, 163, 0.16), rgba(124, 92, 255, 0.14)),
+    var(--card);
+  box-shadow: 0 0 18px rgba(124, 92, 255, 0.18);
+}
+.resume-banner[hidden] { display: none; }
+.resume-text {
+  font-size: 0.95rem;
+  color: var(--text);
+}
+.resume-actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}
+.persist-status {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  color: var(--accent-2);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.persist-status.is-off { color: var(--accent-3); }
 
 /* ---------- 动效偏好：全部关闭 ---------- */
 @media (prefers-reduced-motion: reduce) {
