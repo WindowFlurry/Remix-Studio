@@ -194,11 +194,46 @@
     noiseLowpass.type = 'lowpass'; noiseLowpass.frequency.value = 12000; noiseLowpass.Q.value = 0.7;
 
     const master = ctx.createGain(); master.gain.value = 1;
-    const output = ctx.createGain(); output.gain.value = 1;
 
-    // 节拍器支路：独立直连输出，不受蒙版效果影响
+    // 主输出安全限幅：所有干声 / 混响 / 早期反射 / 噪声 / 节拍器先汇总到 mixBus，
+    // 再经过「压缩器 → 软削波」到 output。
+    // 原因：低频增强、加宽、混响叠加会让峰值超过 0dBFS，浏览器在 destination 处会硬削波；
+    // 鼓点瞬态被削平后产生大量高频谐波，听感就是刺耳的「电流声」。
+    // 这里先把峰值平滑压到安全区，软削波只作最后兜底：
+    //   峰值 ≤ 0.9 的信号在软削波线性区内，原样通过（预增益 0.4 → 0.36 → 还原 2.5）；
+    //   只有接近满刻度的峰值才会被压限，最终峰值不会超过约 0.95。
+    const mixBus = ctx.createGain(); mixBus.gain.value = 1;
+    const limitPre = ctx.createGain(); limitPre.gain.value = 0.4;
+    const limitComp = ctx.createDynamicsCompressor();
+    limitComp.threshold.value = -1;   // dBFS：只处理接近满刻度的峰值
+    limitComp.knee.value = 0;
+    limitComp.ratio.value = 12;       // 峰值限幅
+    limitComp.attack.value = 0.003;   // 3ms，抓住鼓点瞬态
+    limitComp.release.value = 0.2;
+    const limitShaper = ctx.createWaveShaper();
+    limitShaper.oversample = '4x';    // 降低软削波产生的混叠
+    (function () {
+      const n = 2048, curve = new Float32Array(n);
+      const T = 0.9 * 0.4;      // 线性阈值（换算到预增益后的刻度）0.36 → 原始 0.9
+      const CEIL = 0.95 * 0.4;  // 峰值上限（换算后）0.38 → 还原后 0.95
+      for (let i = 0; i < n; i++) {
+        const x = (i / (n - 1)) * 2 - 1;
+        const a = Math.abs(x);
+        curve[i] = a <= T ? x : (x < 0 ? -1 : 1) * (T + (CEIL - T) * Math.tanh((a - T) / (1 - T)) / Math.tanh(1));
+      }
+      limitShaper.curve = curve;
+    })();
+    const limitPost = ctx.createGain(); limitPost.gain.value = 2.5;
+    mixBus.connect(limitPre);
+    limitPre.connect(limitComp);
+    limitComp.connect(limitShaper);
+    limitShaper.connect(limitPost);
+    const output = ctx.createGain(); output.gain.value = 1;
+    limitPost.connect(output);
+
+    // 节拍器支路：独立于蒙版效果，但仍需经过主限幅，避免节拍器自己削波
     const metroGain = ctx.createGain(); metroGain.gain.value = 0;
-    metroGain.connect(output);
+    metroGain.connect(mixBus);
 
     // 声场宽度级（M/S）：mid=(L+R)/2，side=(L−R)/2；输出 L=mid+side·w，R=mid−side·w
     // w=1 原始声场，w=0 单声道，w>1 加宽；节拍器 metroGain 不经过此级
@@ -330,15 +365,15 @@
     // 远近级接在宽度级之后：距离作用于整体声像，再交给环绕级定位
     wideMerge.connect(distAir);
     distAir.connect(distLevel);
-    distLevel.connect(surroundDry); surroundDry.connect(output);
+    distLevel.connect(surroundDry); surroundDry.connect(mixBus);
     distLevel.connect(panner);
     panner.connect(surroundPre); surroundPre.connect(surroundLimit);
-    surroundLimit.connect(surroundPost); surroundPost.connect(surroundWet); surroundWet.connect(output);
+    surroundLimit.connect(surroundPost); surroundPost.connect(surroundWet); surroundWet.connect(mixBus);
     // 远距离早期反射：从远近级之后取出（含空气吸收），加预延迟后直接进输出
     // （不经过 HRTF 摆动：反射是弥散的，跟着头部转反而假）
     distLevel.connect(distVerbSend);
     distVerbSend.connect(distPreDelay); distPreDelay.connect(distConvolver);
-    distConvolver.connect(distVerbWet); distVerbWet.connect(output);
+    distConvolver.connect(distVerbWet); distVerbWet.connect(mixBus);
 
     noiseGain.connect(noiseLowpass);
     noiseLowpass.connect(master);
@@ -472,7 +507,9 @@
       // 远近级调试句柄（测试用）
       distance: { air: distAir, side: distSide, level: distLevel, send: distVerbSend, preDelay: distPreDelay, convolver: distConvolver, wet: distVerbWet },
       // 滤波级调试句柄（测试用：验证 EQ 顺序与低切两级）
-      filters: { input: input, highpass: highpass, lowEq: lowEq, midPeak: midPeak, highShelf: highShelf, shaper: shaper, hpCutA: hpCutA, hpCutB: hpCutB }
+      filters: { input: input, highpass: highpass, lowEq: lowEq, midPeak: midPeak, highShelf: highShelf, shaper: shaper, hpCutA: hpCutA, hpCutB: hpCutB },
+      // 主输出限幅级调试句柄（测试用：验证所有通路都先汇总到限幅总线）
+      limiter: { bus: mixBus, pre: limitPre, comp: limitComp, shaper: limitShaper, post: limitPost }
     };
   }
 

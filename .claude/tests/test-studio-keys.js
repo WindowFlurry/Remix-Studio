@@ -39,6 +39,7 @@ class CtxStub {
   createBufferSource() { return { buffer: null, loop: false, playbackRate: makeParam(1), connect() {}, disconnect() {}, start() {}, stop() {}, onended: null }; }
   createWaveShaper() { return { curve: null, connect() {}, disconnect() {} }; }
   createConvolver() { return { buffer: null, connect() {}, disconnect() {} }; }
+  createDynamicsCompressor() { return { threshold: makeParam(-1), knee: makeParam(0), ratio: makeParam(12), attack: makeParam(0.003), release: makeParam(0.2), connect() {}, disconnect() {} }; }
   createChannelSplitter() { return { connect() {}, disconnect() {} }; }
   createChannelMerger() { return { connect() {}, disconnect() {} }; }
   createBuffer(ch, len, sr) {

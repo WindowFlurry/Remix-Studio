@@ -62,6 +62,7 @@ class CtxStub {
   createOscillator() { return { type: '', frequency: makeParam(440), detune: makeParam(0), connect() {}, disconnect() {}, start() {}, stop() {}, setPeriodicWave() {} }; }
   createWaveShaper() { return wire({ curve: null, oversample: 'none' }); }
   createConvolver() { return { buffer: null, connect() {}, disconnect() {} }; }
+  createDynamicsCompressor() { return wire({ threshold: makeParam(-1), knee: makeParam(0), ratio: makeParam(12), attack: makeParam(0.003), release: makeParam(0.2) }); }
   createChannelSplitter() { return { connect() {}, disconnect() {} }; }
   createChannelMerger() { return { connect() {}, disconnect() {} }; }
   createPanner() {
@@ -520,6 +521,20 @@ ok(near(F.hpCutA.Q.value, 0.541, 1e-3) && near(F.hpCutB.Q.value, 1.307, 1e-3),
 ok(F.highpass.frequency.value === 20, '保护级固定 20Hz：不随低切推子变化');
 ok(F.lowEq.type === 'peaking' && F.lowEq.frequency.value === 80,
   '低频增强改为 80Hz 打点（peaking），不再用 lowshelf 无差别抬起整个次低频');
+
+/* ---------------- 主输出安全限幅（防止低频/混响/宽度叠加后鼓点削波） ---------------- */
+const LIM = engine._graph.limiter;
+ok(!!LIM, '主限幅调试句柄已暴露');
+ok(hasEdge(LIM.bus, LIM.pre) && hasEdge(LIM.pre, LIM.comp) &&
+   hasEdge(LIM.comp, LIM.shaper) && hasEdge(LIM.shaper, LIM.post) &&
+   hasEdge(LIM.post, engine._graph.output),
+  '主总线：mixBus → 0.4 预增益 → 压缩器 → 软削波 → 2.5 还原 → output');
+ok(near(LIM.comp.threshold.value, -1) && near(LIM.comp.ratio.value, 12) &&
+   near(LIM.comp.attack.value, 0.003),
+  '限幅参数：−1dBFS 阈值、12:1、3ms 启动（只压接近满刻度的峰值）');
+ok(hasEdge(engine._graph.surround.dry, LIM.bus) && hasEdge(engine._graph.surround.wet, LIM.bus) &&
+   hasEdge(engine._graph.distance.wet, LIM.bus) && hasEdge(engine._graph.metroGain, LIM.bus),
+  '干声/环绕/早期反射/节拍器全部先汇总到限幅总线');
 
 engine.clearPreset();
 // 回归锁：清预设/新建引擎后「默认不能有任何低切」——曾经因中性值 0.5 配上新映射，

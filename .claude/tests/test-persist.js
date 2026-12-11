@@ -111,6 +111,7 @@ class CtxStub {
   createOscillator() { return { type: '', frequency: makeParam(440), detune: makeParam(0), connect() {}, disconnect() {}, start() {}, stop() {}, setPeriodicWave() {} }; }
   createWaveShaper() { return { curve: null, oversample: 'none', connect() {}, disconnect() {} }; }
   createConvolver() { return { buffer: null, connect() {}, disconnect() {} }; }
+  createDynamicsCompressor() { return { threshold: makeParam(-1), knee: makeParam(0), ratio: makeParam(12), attack: makeParam(0.003), release: makeParam(0.2), connect() {}, disconnect() {} }; }
   createChannelSplitter() { return { connect() {}, disconnect() {} }; }
   createChannelMerger() { return { connect() {}, disconnect() {} }; }
   createPanner() { return { panningModel: '', distanceModel: '', rolloffFactor: 0, refDistance: 1, positionX: makeParam(0), positionY: makeParam(0), positionZ: makeParam(0), connect() {}, disconnect() {}, setPosition() {}, setOrientation() {} }; }
