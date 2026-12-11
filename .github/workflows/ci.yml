@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: 语法检查 + 验收测试
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 语法检查
+        run: |
+          for f in value-editor.js audio-engine.js exporter.js studio.js main.js splice.js overlay.js persist.js rain-data.js; do
+            echo "check $f"
+            node --check "$f"
+          done
+
+      - name: Node 仿真验收测试
+        run: |
+          node .claude/tests/check-ids.js
+          node .claude/tests/test-sliders.js
+          node .claude/tests/test-studio-keys.js
+          node .claude/tests/test-persist.js

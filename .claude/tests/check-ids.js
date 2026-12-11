@@ -1,7 +1,9 @@
 /* Remix Studio — id/class 完整性自动比对 */
 'use strict';
 const fs = require('fs');
-const DIR = 'C:/Users/Lenovo/Desktop/xo-studio2/';
+const path = require('path');
+// 相对脚本位置解析项目根目录，本地与 CI 通用
+const DIR = path.resolve(__dirname, '../..') + path.sep;
 const html = fs.readFileSync(DIR + 'index.html', 'utf8');
 const css = fs.readFileSync(DIR + 'style.css', 'utf8');
 const jsFiles = ['value-editor.js', 'rain-data.js', 'audio-engine.js', 'exporter.js', 'studio.js', 'main.js', 'splice.js', 'overlay.js', 'persist.js'];

@@ -1,5 +1,7 @@
 # Remix Studio
 
+[![CI](https://github.com/WindowFlurry/Remix-Studio/actions/workflows/ci.yml/badge.svg)](https://github.com/WindowFlurry/Remix-Studio/actions/workflows/ci.yml)
+
 纯浏览器的多轨音频二创工作台：导入音频，套场景、做拼接、玩叠加，最后导出成品。
 
 无需安装、无需登录、没有后端。所有音频处理都在本地通过 Web Audio API 完成，文件不会上传到任何服务器。
@@ -143,6 +145,8 @@ node .claude/tests/test-studio-keys.js
 node .claude/tests/test-persist.js
 node .claude/tests/check-ids.js
 ```
+
+每次 push / Pull Request 都会由 GitHub Actions 自动执行上述语法检查和全部验收测试，配置见 `.github/workflows/ci.yml`。
 
 ## 技术栈
 

@@ -6,7 +6,9 @@
 'use strict';
 const fs = require('fs');
 const vm = require('vm');
-const DIR = 'C:/Users/Lenovo/Desktop/xo-studio2/';
+const path = require('path');
+// 相对脚本位置解析项目根目录，本地与 CI 通用
+const DIR = path.resolve(__dirname, '../..') + path.sep;
 
 let failures = 0;
 function ok(cond, msg) {
